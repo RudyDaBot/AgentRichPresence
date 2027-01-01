@@ -1,0 +1,30 @@
+# Local config & secrets
+config.json
+.env
+.env.*
+*.secret
+*.secrets
+secrets.*
+*.key
+*.pem
+*token*
+!config.example.json
+
+# Python cache & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Logs & runtime files
+*.log
+*.pid
+*.sock
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+*~

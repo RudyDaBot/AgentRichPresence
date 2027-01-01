@@ -1,0 +1,57 @@
+{
+  "claude": {
+    "file": "assets/claude.png",
+    "url": "https://unpkg.com/@lobehub/icons-static-png@latest/dark/claude-color.png",
+    "resolved_url": "https://unpkg.com/@lobehub/icons-static-png@2.13.0/dark/claude-color.png"
+  },
+  "codex": {
+    "file": "assets/codex.png",
+    "url": "https://unpkg.com/@lobehub/icons-static-png@latest/dark/codex-color.png",
+    "resolved_url": "https://unpkg.com/@lobehub/icons-static-png@2.13.0/dark/codex-color.png"
+  },
+  "gemini": {
+    "file": "assets/gemini.png",
+    "url": "https://unpkg.com/@lobehub/icons-static-png@latest/dark/gemini-color.png",
+    "resolved_url": "https://unpkg.com/@lobehub/icons-static-png@2.13.0/dark/gemini-color.png"
+  },
+  "agy": {
+    "file": "assets/agy.png",
+    "url": "https://unpkg.com/@lobehub/icons-static-png@latest/dark/antigravity-color.png",
+    "resolved_url": "https://unpkg.com/@lobehub/icons-static-png@2.13.0/dark/antigravity-color.png"
+  },
+  "opencode": {
+    "file": "assets/opencode.png",
+    "url": "https://unpkg.com/@lobehub/icons-static-png@latest/dark/opencode.png",
+    "resolved_url": "https://unpkg.com/@lobehub/icons-static-png@2.13.0/dark/opencode.png"
+  },
+  "copilot": {
+    "file": "assets/copilot.png",
+    "url": "https://unpkg.com/@lobehub/icons-static-png@latest/dark/githubcopilot.png",
+    "resolved_url": "https://unpkg.com/@lobehub/icons-static-png@2.13.0/dark/githubcopilot.png"
+  },
+  "cursor-agent": {
+    "file": "assets/cursor-agent.png",
+    "url": "https://unpkg.com/@lobehub/icons-static-png@latest/dark/cursor.png",
+    "resolved_url": "https://unpkg.com/@lobehub/icons-static-png@2.13.0/dark/cursor.png"
+  },
+  "cline": {
+    "file": "assets/cline.png",
+    "url": "https://unpkg.com/@lobehub/icons-static-png@latest/dark/cline.png",
+    "resolved_url": "https://unpkg.com/@lobehub/icons-static-png@2.13.0/dark/cline.png"
+  },
+  "goose": {
+    "file": "assets/goose.png",
+    "url": "https://unpkg.com/@lobehub/icons-static-png@latest/dark/goose.png",
+    "resolved_url": "https://unpkg.com/@lobehub/icons-static-png@2.13.0/dark/goose.png"
+  },
+  "aider": {
+    "file": "assets/aider.png",
+    "url": "https://aider.chat/assets/icons/android-chrome-384x384.png",
+    "resolved_url": "https://aider.chat/assets/icons/android-chrome-384x384.png"
+  },
+  "amp": {
+    "file": "assets/amp.png",
+    "url": "https://unpkg.com/@lobehub/icons-static-png@latest/dark/amp.png",
+    "resolved_url": "https://unpkg.com/@lobehub/icons-static-png@2.13.0/dark/amp.png"
+  }
+}
