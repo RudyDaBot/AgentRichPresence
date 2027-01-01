@@ -5,12 +5,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+
+IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
 
 
 @dataclass(frozen=True)
@@ -121,6 +127,8 @@ _IGNORED_SCRIPTS = ("agent_presence.py", "hello_rpc.py", "detector.py")
 
 
 def _boot_time() -> float:
+    if not IS_LINUX:
+        return time.time()
     try:
         with open("/proc/stat", "r", encoding="utf-8") as f:
             for line in f:
@@ -131,11 +139,32 @@ def _boot_time() -> float:
     return time.time()
 
 
-_CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"]) if hasattr(os, "sysconf") else 100
+_CLK_TCK = (
+    os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+    if (IS_LINUX and hasattr(os, "sysconf") and "SC_CLK_TCK" in os.sysconf_names)
+    else 100
+)
 _BOOT_TIME = _boot_time()
 
 
-def scan_processes() -> dict[int, ProcessInfo]:
+def _parse_etime(text: str) -> float:
+    """Parse POSIX ps etime format ([[dd-]hh:]mm:ss) into elapsed seconds."""
+    text = text.strip()
+    days = 0
+    if "-" in text:
+        d_str, text = text.split("-", 1)
+        days = int(d_str)
+    parts = [int(p) for p in text.split(":")]
+    if len(parts) == 3:
+        hours, mins, secs = parts
+    elif len(parts) == 2:
+        hours, mins, secs = 0, parts[0], parts[1]
+    else:
+        hours, mins, secs = 0, 0, parts[0]
+    return float(days * 86400 + hours * 3600 + mins * 60 + secs)
+
+
+def _scan_processes_linux() -> dict[int, ProcessInfo]:
     """Read process metadata from /proc for the current PID namespace."""
     procs: dict[int, ProcessInfo] = {}
     my_uid = os.getuid()
@@ -183,37 +212,160 @@ def scan_processes() -> dict[int, ProcessInfo]:
     return procs
 
 
+def _scan_processes_macos() -> dict[int, ProcessInfo]:
+    """Scan current user's processes on macOS via `ps` (CWDs filled lazily via `lsof`)."""
+    now = time.time()
+    out = _run_cmd(["ps", "-u", str(os.getuid()), "-o", "pid=,ppid=,etime=,comm=,args="], timeout=3.0)
+    if not out:
+        return {}
+    procs: dict[int, ProcessInfo] = {}
+    for line in out.splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            elapsed = _parse_etime(parts[2])
+        except ValueError:
+            continue
+        comm = os.path.basename(parts[3])
+        args_str = parts[4] if len(parts) >= 5 else parts[3]
+        try:
+            argv = tuple(shlex.split(args_str))
+        except ValueError:
+            argv = tuple(args_str.split())
+        procs[pid] = ProcessInfo(
+            pid=pid,
+            ppid=ppid,
+            comm=comm,
+            argv=argv,
+            cwd=None,
+            tty_nr=0,
+            start_time=now - elapsed,
+        )
+    return procs
+
+
+def _lookup_macos_cwds(pids: list[int]) -> dict[int, str]:
+    """Batch-fetch CWDs for a small list of macOS PIDs using `lsof`."""
+    if not pids or not shutil.which("lsof"):
+        return {}
+    pid_arg = ",".join(str(p) for p in pids)
+    out = _run_cmd(["lsof", "-a", "-d", "cwd", "-Fn", "-p", pid_arg], timeout=3.0)
+    if not out:
+        return {}
+    cwds: dict[int, str] = {}
+    cur_pid: int | None = None
+    for line in out.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            cur_pid = int(line[1:])
+        elif line.startswith("n") and cur_pid is not None:
+            cwds[cur_pid] = line[1:]
+    return cwds
+
+
+def _scan_processes_windows() -> dict[int, ProcessInfo]:
+    """Scan processes on Windows via psutil (preferred) or PowerShell CIM fallback."""
+    procs: dict[int, ProcessInfo] = {}
+    try:
+        import psutil  # type: ignore
+
+        for p in psutil.process_iter(["pid", "ppid", "name", "cmdline", "cwd", "create_time"]):
+            try:
+                info = p.info
+                pid = int(info["pid"])
+                ppid = int(info.get("ppid") or 0)
+                comm = str(info.get("name") or "")
+                cmdline = info.get("cmdline") or ([comm] if comm else [])
+                argv = tuple(str(x) for x in cmdline if x)
+                cwd = info.get("cwd") or None
+                ctime = float(info.get("create_time") or time.time())
+                procs[pid] = ProcessInfo(
+                    pid=pid, ppid=ppid, comm=comm, argv=argv, cwd=cwd, tty_nr=0, start_time=ctime
+                )
+            except (psutil.Error, OSError, ValueError, TypeError):
+                continue
+        return procs
+    except ImportError:
+        pass
+
+    ps_script = (
+        "Get-CimInstance Win32_Process | "
+        "Select-Object ProcessId,ParentProcessId,Name,CommandLine | "
+        "ConvertTo-Json -Compress"
+    )
+    out = _run_cmd(["powershell", "-NoProfile", "-Command", ps_script], timeout=5.0)
+    if not out:
+        return {}
+    try:
+        rows = json.loads(out)
+        if isinstance(rows, dict):
+            rows = [rows]
+    except ValueError:
+        return {}
+    now = time.time()
+    for row in rows:
+        try:
+            pid = int(row.get("ProcessId") or 0)
+            ppid = int(row.get("ParentProcessId") or 0)
+            comm = str(row.get("Name") or "")
+            cmd = str(row.get("CommandLine") or comm)
+            argv = tuple(shlex.split(cmd, posix=False)) if cmd else ()
+            procs[pid] = ProcessInfo(
+                pid=pid, ppid=ppid, comm=comm, argv=argv, cwd=None, tty_nr=0, start_time=now
+            )
+        except (ValueError, TypeError):
+            continue
+    return procs
+
+
+def scan_processes() -> dict[int, ProcessInfo]:
+    """Read running process metadata on Linux, macOS, or Windows."""
+    if IS_WINDOWS:
+        return _scan_processes_windows()
+    if IS_MACOS:
+        return _scan_processes_macos()
+    return _scan_processes_linux()
+
+
+def _strip_win_ext(name: str) -> str:
+    low = name.lower()
+    for ext in (".exe", ".cmd", ".bat", ".ps1"):
+        if low.endswith(ext):
+            return name[: -len(ext)]
+    return name
+
+
 def _match_agent(proc: ProcessInfo) -> tuple[str, str] | None:
     if not proc.argv:
         return None
 
     # Ignore shells and our own scripts
-    exe_base = os.path.basename(proc.argv[0])
-    if exe_base in _SHELLS:
+    exe_base = _strip_win_ext(os.path.basename(proc.argv[0].strip('"')))
+    if exe_base.lower() in _SHELLS or exe_base.lower() in ("cmd", "powershell", "pwsh"):
         return None
     joined = " ".join(proc.argv)
     if any(s in joined for s in _IGNORED_SCRIPTS):
         return None
     # Skip transient search/inspect tools referencing agent names
-    if exe_base in ("grep", "rg", "ag", "ps", "pgrep", "pkill", "ls", "cat", "head", "tail"):
+    if exe_base in ("grep", "rg", "ag", "ps", "pgrep", "pkill", "ls", "cat", "head", "tail", "lsof"):
         return None
 
     # Match direct binary basename or first non-interpreter script arg
-    candidate_bases = {exe_base, proc.comm}
-    if exe_base in _INTERPRETERS:
+    candidate_bases = {exe_base.lower(), _strip_win_ext(proc.comm).lower()}
+    if exe_base.lower() in _INTERPRETERS:
         for arg in proc.argv[1:4]:
             if arg.startswith("-"):
                 continue
-            candidate_bases.add(os.path.basename(arg))
+            candidate_bases.add(_strip_win_ext(os.path.basename(arg.strip('"'))).lower())
             break
 
-    # Skip version-only or mcp helper checks? Keep matching simple and accurate.
     for agent_id, display_name, names, patterns in AGENT_SIGNATURES:
         if candidate_bases & names:
             return agent_id, display_name
         if any(pat.search(joined) for pat in patterns):
-            # Avoid matching `node` running a sub-command like `grep` or `npm install`
-            if exe_base in ("npm", "yarn", "pnpm") and any(
+            if exe_base.lower() in ("npm", "yarn", "pnpm") and any(
                 sub in proc.argv[1:3] for sub in ("install", "i", "add", "update", "uninstall")
             ):
                 continue
@@ -251,19 +403,29 @@ def find_running_agents(procs: dict[int, ProcessInfo]) -> list[AgentInstance]:
             raw_matches[pid] = m
 
     # Deduplicate wrapper/child processes that share an ancestor of the same agent.
-    agents: list[AgentInstance] = []
-    for pid, (agent_id, display_name) in raw_matches.items():
+    top_pids: list[int] = []
+    for pid, (agent_id, _) in raw_matches.items():
         ancestor_pids = _ancestors(procs[pid].ppid, procs)
         if any(raw_matches.get(apid, (None, None))[0] == agent_id for apid in ancestor_pids):
             continue
+        top_pids.append(pid)
+
+    macos_cwds: dict[int, str] = {}
+    if IS_MACOS and top_pids:
+        macos_cwds = _lookup_macos_cwds(top_pids)
+
+    agents: list[AgentInstance] = []
+    for pid in top_pids:
+        agent_id, display_name = raw_matches[pid]
         proc = procs[pid]
+        cwd = proc.cwd or macos_cwds.get(pid)
         agents.append(
             AgentInstance(
                 pid=pid,
                 agent_id=agent_id,
                 display_name=display_name,
-                cwd=proc.cwd,
-                project=_project_name(proc.cwd),
+                cwd=cwd,
+                project=_project_name(cwd),
                 start_time=proc.start_time,
                 command=" ".join(proc.argv),
             )
@@ -520,12 +682,103 @@ send(workspace.activeWindow || workspace.activeClient);
             self._script_path = None
 
 
+def _get_windows_focus() -> FocusInfo:
+    """Return the active foreground window PID and title on Windows via ctypes."""
+    info = FocusInfo()
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return info
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        info.window_pid = int(pid.value) or None
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            info.window_title = buf.value
+        info.source = "win32"
+    except Exception as exc:
+        info.notes.append(f"Win32 focus error: {exc}")
+    return info
+
+
+def _macos_tty_fg_pid(tty_path: str) -> int | None:
+    """Return the foreground-ish leaf PID attached to a macOS tty device."""
+    tty_short = os.path.basename(tty_path)
+    out = _run_cmd(["ps", "-t", tty_short, "-o", "pid=,stat=,comm="], timeout=2.0)
+    if not out:
+        return None
+    fg_pids: list[int] = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        stat = parts[1]
+        if "+" in stat:  # foreground process group on this tty
+            fg_pids.append(int(parts[0]))
+    return fg_pids[-1] if fg_pids else None
+
+
+def _get_macos_focus() -> FocusInfo:
+    """Return the frontmost app PID and active Terminal/iTerm2 tab foreground PID on macOS."""
+    info = FocusInfo()
+    if not shutil.which("osascript"):
+        info.notes.append("osascript not available")
+        return info
+
+    script = (
+        'tell application "System Events"\n'
+        '  set fp to first application process whose frontmost is true\n'
+        '  return (unix id of fp as text) & "\t" & (name of fp)\n'
+        'end tell'
+    )
+    out = _run_cmd(["osascript", "-e", script], timeout=2.0)
+    if not out:
+        return info
+    parts = out.split("\t", 1)
+    if parts[0].isdigit():
+        info.window_pid = int(parts[0])
+    info.window_class = parts[1].strip() if len(parts) > 1 else ""
+    info.source = "osascript"
+
+    tty_path: str | None = None
+    low = info.window_class.lower()
+    if low == "terminal":
+        tty_path = _run_cmd(
+            ["osascript", "-e", 'tell application "Terminal" to get tty of selected tab of front window'],
+            timeout=2.0,
+        )
+        if tty_path:
+            info.source = "osascript+terminal"
+    elif "iterm" in low:
+        tty_path = _run_cmd(
+            ["osascript", "-e", 'tell application "iTerm2" to get tty of current session of current window'],
+            timeout=2.0,
+        )
+        if tty_path:
+            info.source = "osascript+iterm2"
+
+    if tty_path and tty_path.startswith("/dev/"):
+        fg = _macos_tty_fg_pid(tty_path)
+        if fg is not None:
+            info.terminal_fg_pid = fg
+
+    return info
+
+
 class FocusTracker:
     """Best-effort focused window & terminal process resolver."""
 
     def __init__(self) -> None:
         self._kwin: KWinFocusListener | None = None
-        if os.environ.get("XDG_CURRENT_DESKTOP", "").upper().find("KDE") != -1 or shutil.which("kwin_wayland"):
+        if IS_LINUX and (
+            os.environ.get("XDG_CURRENT_DESKTOP", "").upper().find("KDE") != -1
+            or shutil.which("kwin_wayland")
+        ):
             self._kwin = KWinFocusListener()
 
     def start(self) -> None:
@@ -537,6 +790,18 @@ class FocusTracker:
             self._kwin.stop()
 
     def get_focus(self, procs: dict[int, ProcessInfo]) -> FocusInfo:
+        if IS_WINDOWS:
+            return _get_windows_focus()
+        if IS_MACOS:
+            info = _get_macos_focus()
+            candidate = info.terminal_fg_pid or info.window_pid
+            if candidate is not None and candidate in procs and procs[candidate].comm.startswith("tmux"):
+                pane_pid = _resolve_tmux_active_pid(candidate)
+                if pane_pid is not None:
+                    info.terminal_fg_pid = pane_pid
+                    info.source = f"{info.source}+tmux"
+            return info
+
         info = FocusInfo()
 
         # 1. KDE KWin (Wayland or X11)

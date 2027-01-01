@@ -16,6 +16,8 @@ fi
 notify() {
     if command -v notify-send >/dev/null 2>&1; then
         notify-send -a "Agent Presence" "$1" "${2:-}" >/dev/null 2>&1 || true
+    elif command -v osascript >/dev/null 2>&1; then
+        osascript -e "display notification \"${2:-}\" with title \"$1\"" >/dev/null 2>&1 || true
     fi
 }
 
